@@ -331,7 +331,8 @@ def fetch_orthodox_saint() -> list:
             re.IGNORECASE
         )
         nav_noise = {"go to a specific date", "search by name", "lives of the saints",
-                     "the orthodox church in america"}
+                     "the orthodox church in america", "previous day", "next day",
+                     "feasts & saints", "feasts &amp; saints"}
 
         saints = []
         for chunk in chunks:
