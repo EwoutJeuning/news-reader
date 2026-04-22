@@ -1122,6 +1122,13 @@ SHELL = r"""<!DOCTYPE html>
       <input type="password" id="s-smtp-pass" placeholder="">
       <div class="hint">Gmail: Beveiliging → 2-staps → App-wachtwoorden</div>
 
+      <hr style="margin:1rem 0;border-color:#eee">
+
+      <label style="margin-bottom:.5rem">Bronnen (laatste ophaalronde)</label>
+      <div id="source-health" style="display:flex;flex-direction:column;gap:4px">
+        <span style="font-family:var(--ff-m);font-size:.65rem;color:var(--ink-muted)">Nog niet opgehaald</span>
+      </div>
+
       <div class="modal-footer">
         <button class="btn-cancel" onclick="closeSettings()">Annuleren</button>
         <button class="btn-save" onclick="saveSettings()">Opslaan</button>
@@ -1224,7 +1231,10 @@ SHELL = r"""<!DOCTYPE html>
 
     // Settings modal
     function openSettings() {
-      fetch('/api/config').then(r=>r.json()).then(cfg => {
+      Promise.all([
+        fetch('/api/config').then(r=>r.json()),
+        fetch('/api/status').then(r=>r.json()),
+      ]).then(([cfg, st]) => {
         document.getElementById('s-api-key').value   = cfg.openrouter_api_key  || '';
         document.getElementById('s-model').value     = cfg.openrouter_model    || '';
         document.getElementById('s-email-to').value  = cfg.email_to            || '';
@@ -1232,6 +1242,19 @@ SHELL = r"""<!DOCTYPE html>
         document.getElementById('s-smtp-port').value = cfg.smtp_port           || '587';
         document.getElementById('s-smtp-user').value = cfg.smtp_user           || '';
         document.getElementById('s-smtp-pass').value = cfg.smtp_pass           || '';
+        const counts = st.source_counts || {};
+        const sh = document.getElementById('source-health');
+        const names = Object.keys(counts);
+        if (names.length === 0) {
+          sh.innerHTML = '<span style="font-family:var(--ff-m);font-size:.65rem;color:var(--ink-muted)">Nog niet opgehaald</span>';
+        } else {
+          sh.innerHTML = names.map(name => {
+            const n = counts[name];
+            const ok = n > 0;
+            const dot = `<span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${ok?'#1a6b3c':'#ae1c28'};flex-shrink:0;margin-top:2px"></span>`;
+            return `<div style="display:flex;align-items:flex-start;gap:6px">${dot}<span style="font-family:var(--ff-m);font-size:.6rem;font-weight:600;text-transform:uppercase;letter-spacing:.8px;color:var(--ink-muted)">${name} — ${n} art.</span></div>`;
+          }).join('');
+        }
         document.getElementById('settings-modal').classList.add('open');
       });
     }
