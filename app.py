@@ -4,7 +4,7 @@ Run:  python app.py
 Open: http://localhost:5000
 """
 
-import subprocess, json, re, threading, shutil, os, smtplib, time
+import json, re, threading, os, smtplib, time
 import urllib.request, urllib.error, urllib.parse, xml.etree.ElementTree as ET
 from datetime import datetime
 from email.mime.multipart import MIMEMultipart
@@ -33,30 +33,15 @@ def save_config(data: dict):
     CONFIG_PATH.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
 
 # ---------------------------------------------------------------------------
-# Find claude executable
-# ---------------------------------------------------------------------------
-def _find_claude() -> str:
-    found = shutil.which("claude")
-    if found:
-        return found
-    for c in [
-        Path(os.environ.get("APPDATA","")) / "npm" / "claude.cmd",
-        Path(os.environ.get("APPDATA","")) / "npm" / "claude",
-    ]:
-        if c.exists():
-            return str(c)
-    raise FileNotFoundError("claude CLI not found")
-
-CLAUDE_CMD = _find_claude()
-
-# ---------------------------------------------------------------------------
 # Shared state
 # ---------------------------------------------------------------------------
 _state = {
-    "status":   "idle",
-    "log":      [],
-    "briefing": None,
-    "fetched_at": None,
+    "status":      "idle",
+    "log":         [],
+    "briefing":    None,
+    "fetched_at":  None,
+    "last_error":  "",
+    "source_counts": {},
 }
 _lock = threading.Lock()
 
@@ -76,7 +61,6 @@ DUTCH_SOURCES = []  # geen Nederlandse bronnen meer
 INTERNATIONAL_SOURCES = [
     {"name": "Foreign Policy",    "rss": "https://foreignpolicy.com/feed/"},
     {"name": "The Economist",     "rss": "https://www.economist.com/international/rss.xml"},
-    {"name": "Financial Times",    "rss": "https://www.ft.com/rss/home/world"},
     {"name": "Reuters",            "rss": "https://feeds.reuters.com/reuters/worldNews"},
     {"name": "New York Times",    "rss": "https://rss.nytimes.com/services/xml/rss/nyt/World.xml"},
     {"name": "Al Jazeera",        "rss": "https://www.aljazeera.com/xml/rss/all.xml"},
@@ -152,21 +136,6 @@ def fetch_rss(src: dict) -> list:
         return []
 
 
-
-# ---------------------------------------------------------------------------
-# Claude (for fact + saint)
-# ---------------------------------------------------------------------------
-def claude(prompt: str, timeout: int = 180, tools: list = None) -> str:
-    base = ["cmd","/c",CLAUDE_CMD] if CLAUDE_CMD.lower().endswith(".cmd") else [CLAUDE_CMD]
-    cmd  = base + ["-p","--output-format","text","--dangerously-skip-permissions"]
-    if tools:
-        cmd.append("--allowedTools=" + ",".join(tools))
-    cmd.append(prompt)
-    r = subprocess.run(cmd, capture_output=True, timeout=timeout,
-                       encoding="utf-8", errors="replace")
-    if r.returncode != 0 and r.stderr.strip():
-        log(f"  [claude stderr] {r.stderr.strip()[:200]}")
-    return r.stdout.strip()
 
 FACTS_LOG_PATH = Path(__file__).parent / "facts_log.json"
 
@@ -526,7 +495,8 @@ def render_newsletter(curated: dict, ukraine_fact: dict, saints: list) -> str:
         img_url   = s.get("image_url","") or ""
         if not href.startswith("http"): href = "#"
         feast_html = f'<span class="feast-label">{feast}</span>' if feast else ""
-        img_html   = f'<img class="saint-img" src="{esc(img_url)}" alt="{name}" loading="lazy">' if img_url else ""
+        img_html   = (f'<img class="saint-img" src="{esc(img_url)}" alt="{name}" loading="lazy">'
+                      if img_url else '<div class="saint-img-placeholder">✝</div>')
         return f"""<div class="saint-card">{img_html}{feast_html}
           <h4><a href="{esc(href)}" target="_blank">{name}</a></h4>
           <p>{story_txt}</p>
@@ -758,11 +728,15 @@ def do_fetch():
 
         log("Nieuws ophalen via RSS...")
         all_articles = []
+        counts = {}
         for src in DUTCH_SOURCES + INTERNATIONAL_SOURCES:
             log(f"  {src['name']}")
             arts = fetch_rss(src)
+            counts[src["name"]] = len(arts)
             log(f"    → {len(arts)}")
             all_articles.extend(arts)
+        with _lock:
+            _state["source_counts"] = counts
 
         all_articles = deduplicate(all_articles)
         log(f"Totaal: {len(all_articles)} unieke artikelen")
@@ -771,19 +745,34 @@ def do_fetch():
         log("AI curation via OpenRouter...")
         curated = curate_with_ai(all_articles, ukraine_fact, saints)
 
-        if curated:
-            content = render_newsletter(curated, ukraine_fact, saints)
-        else:
-            nl_arts, intl_arts = [], []
-            for a in all_articles:
-                (nl_arts if a.get("source") in [s["name"] for s in DUTCH_SOURCES] else intl_arts).append(a)
-            ua_arts, fp_arts = split_articles(intl_arts)
-            content = render_fallback(ukraine_fact, saints, nl_arts, ua_arts, fp_arts)
+        if not curated:
+            # Geen AI-key: bouw een minimale curated dict van de ruwe artikelen
+            raw = all_articles[:40]
+            curated = {
+                "intro": "Geen AI-curatie — ruwe artikelen zonder redactionele samenvatting.",
+                "model_used": "",
+                "stories": [
+                    {
+                        "rank": i + 1,
+                        "title": a.get("title", ""),
+                        "summary": a.get("summary", ""),
+                        "source": a.get("source", ""),
+                        "url": a.get("url", ""),
+                        "category": "overig",
+                    }
+                    for i, a in enumerate(raw)
+                ],
+            }
+        content = render_newsletter(curated, ukraine_fact, saints)
 
         base = Path(__file__).parent
         (base/"briefings").mkdir(exist_ok=True)
         fname = datetime.now().strftime("briefing_%Y-%m-%d_%H%M.html")
         (base/"briefings"/fname).write_text(content, encoding="utf-8")
+        # Bewaar alleen de laatste 7 briefings
+        old = sorted((base/"briefings").glob("briefing_*.html"), key=lambda f: f.stat().st_mtime)
+        for f in old[:-7]:
+            f.unlink(missing_ok=True)
 
         with _lock:
             _state["briefing"]   = content
@@ -794,7 +783,8 @@ def do_fetch():
         log(f"FOUT: {e}")
         import traceback; log(traceback.format_exc()[:400])
         with _lock:
-            _state["status"] = "error"
+            _state["status"]     = "error"
+            _state["last_error"] = str(e)
 
 # ---------------------------------------------------------------------------
 # Shell HTML
@@ -968,6 +958,12 @@ SHELL = r"""<!DOCTYPE html>
     .saint-img{float:right;width:72px;height:88px;object-fit:cover;
       border-radius:var(--r-sm);border:1px solid var(--amber-border);
       margin:0 0 .4rem .75rem}
+    .saint-img-placeholder{float:right;width:72px;height:88px;
+      border-radius:var(--r-sm);border:1px solid var(--amber-border);
+      background:var(--amber-bg);margin:0 0 .4rem .75rem;
+      display:flex;align-items:center;justify-content:center;
+      font-family:var(--ff-d);font-size:1.6rem;font-style:italic;
+      color:var(--amber-border)}
 
     /* ── FALLBACK CARD STYLES ────────────────────────────────────────── */
     .section-label{display:flex;align-items:center;gap:.6rem;margin:1.6rem 0 .65rem}
@@ -1030,6 +1026,7 @@ SHELL = r"""<!DOCTYPE html>
   <header class="topbar" role="banner">
     <h1>Ochtend Briefing</h1>
     <span class="date" id="topbar-date"></span>
+    <span class="date" id="staleness" style="margin-left:auto"></span>
     <button class="btn btn-email" id="btn-email" onclick="sendEmail()" style="display:none">✉ Verstuur</button>
     <button class="btn btn-fetch" id="btn-fetch" onclick="startFetch()">Ophalen</button>
     <button class="btn-dark" id="btn-dark" onclick="toggleTheme()">☾</button>
@@ -1143,13 +1140,25 @@ SHELL = r"""<!DOCTYPE html>
             document.getElementById('content').innerHTML = html;
             document.getElementById('status-bar').classList.remove('visible');
             document.getElementById('btn-email').style.display = 'inline-block';
+            updateStaleness(new Date().toISOString());
             window.scrollTo(0,0);
           });
         } else if (data.status === 'error') {
           clearInterval(polling);
-          document.getElementById('status-text').textContent = 'Fout. Zie log.';
           document.getElementById('spinner').style.display = 'none';
+          document.getElementById('status-text').textContent = 'Ophalen mislukt';
           setFetching(false);
+          const errMsg = data.last_error || 'Onbekende fout';
+          const errCard = document.createElement('div');
+          errCard.id = 'error-card';
+          errCard.innerHTML =
+            '<div style="padding:16px;border-left:3px solid #ae1c28;border-radius:4px;background:#fff;margin:16px 0">' +
+            '<p style="font-family:\'IBM Plex Mono\',monospace;font-size:13px;color:#ae1c28;margin-bottom:10px;overflow:hidden;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical">' + errMsg.replace(/</g,'&lt;') + '</p>' +
+            '<button onclick="document.getElementById(\'error-card\').remove();startFetch()" style="font-family:\'IBM Plex Mono\',monospace;font-size:10px;font-weight:500;text-transform:uppercase;letter-spacing:1px;background:#0057b7;color:#fff;border:none;border-radius:2px;padding:.32rem .75rem;cursor:pointer">Probeer opnieuw</button>' +
+            '</div>';
+          const existing = document.getElementById('error-card');
+          if (existing) existing.remove();
+          document.getElementById('content').prepend(errCard);
         }
       });
     }
@@ -1201,6 +1210,15 @@ SHELL = r"""<!DOCTYPE html>
         });
     }
 
+    function updateStaleness(fetchedAt) {
+      const el = document.getElementById('staleness');
+      if (!el || !fetchedAt) return;
+      const diff = Math.round((Date.now() - new Date(fetchedAt)) / 3600000);
+      if (diff < 1) { el.textContent = 'Zojuist opgehaald'; el.style.color = ''; }
+      else if (diff < 13) { el.textContent = diff + 'u geleden opgehaald'; el.style.color = ''; }
+      else { el.textContent = diff + 'u geleden — mogelijk verouderd'; el.style.color = '#ae1c28'; }
+    }
+
     // Load existing content on page open
     fetch('/api/status').then(r=>r.json()).then(data => {
       if (data.briefing_available) {
@@ -1209,6 +1227,7 @@ SHELL = r"""<!DOCTYPE html>
           const es = document.getElementById('empty-state');
           if (es) es.style.display = 'none';
           document.getElementById('btn-email').style.display = 'inline-block';
+          updateStaleness(data.fetched_at);
         });
       }
       if (data.status === 'fetching') {
@@ -1245,6 +1264,8 @@ def api_status():
             "log":                _state["log"][-100:],
             "fetched_at":         _state["fetched_at"],
             "briefing_available": _state["briefing"] is not None,
+            "last_error":         _state["last_error"],
+            "source_counts":      _state["source_counts"],
         })
 
 @app.route("/api/content")
@@ -1294,7 +1315,7 @@ def _daily_fetch_scheduler():
         log("[scheduler] Auto-fetch gestart")
         try:
             req = urllib.request.Request(
-                "http://127.0.0.1:5000/fetch",
+                "http://127.0.0.1:5000/api/fetch",
                 data=b"",
                 method="POST",
             )

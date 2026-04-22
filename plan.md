@@ -62,3 +62,69 @@ A personal Dutch morning intelligence briefing web app. Single user (the develop
 - Single `app.py` — Flask routes, HTML shell, CSS, JS, data fetching, AI calls, rendering all in one file. This is intentional: one file to run, no build step, no dependencies beyond Flask + Python stdlib.
 - OpenRouter is the only external AI dependency. Claude CLI (`subprocess`) is still imported but only used for the `claude()` helper which is now unused after Ukraine fact moved to OpenRouter.
 - `_state` dict is shared across threads via `_lock`. No persistence between restarts except `config.json` (API keys, SMTP) and `facts_log.json` (Ukraine fact history).
+
+<!-- AUTONOMOUS DECISION LOG -->
+## Decision Audit Trail
+
+| # | Phase | Decision | Classification | Principle | Rationale | Rejected |
+|---|-------|----------|----------------|-----------|-----------|---------|
+| 1 | CEO | Add staleness indicator (new P0) | Mechanical | P1 Completeness | CEO subagent: "Silent staleness is the habit killer." If fetch fails silently, user sees old content and stops opening app. Missing from plan entirely. | Ignoring it |
+| 2 | CEO | Reorder: P5 (remove FT) becomes first task | Mechanical | P3 Pragmatic | 2-line change, zero risk. Do it before anything else. | Keeping P1-first order |
+| 3 | CEO | Deprioritize source health display (P3) | Mechanical | P5 Explicit | CEO: "developer-facing feature masquerading as user value." Merge staleness signal handles this better. | Building separate source health UI |
+| 4 | CEO | Keep single-file architecture | Taste | P5 Explicit | CEO flags this as a 6-month regret, but splitting app.py is a full-day refactor for a personal tool with one developer. Defer. | Splitting into modules now |
+| 5 | CEO | Add "last fetched X ago" display | Mechanical | P1 Completeness | Staleness signal. Show timestamp prominently, change color if > 12h old. | No staleness indicator |
+| 6 | CEO | OpenRouter fallback note | Mechanical | P6 Action | Note in README: if OpenRouter fails, previous briefing is readable but stale. No code change needed now — P4 (keep last 7 briefings) already provides this. | Building a cached-briefing fallback system |
+
+## Design Review Findings (Phase 2)
+
+### P1 Error Card — specificatie
+- Container: `padding:16px`, `border-radius:4px` (var(--r)), `margin:16px 0`, `border-left:3px solid #ae1c28`, `background:var(--surface-2)`
+- Foutmelding tekst: 13px IBM Plex Mono, `color:#ae1c28`, max 3 regels met "toon meer" toggle
+- Retry button: IBM Plex Mono 500, uppercase, 10px, letter-spacing 1px — zelfde als `.btn` patroon
+- Tijdens retry: button disabled + bestaande spinner pattern hergebruiken (geen nieuwe variant)
+
+### P2 Fallback banner
+- Toon bovenin de content column: `12px IBM Plex Mono`, `color:var(--ink-muted)`, tekst "Geen AI-curatie — ruwe artikelen"
+- Border-bottom `1px solid var(--border)`, `padding-bottom:8px`, `margin-bottom:16px`
+
+### P3 Source health — verplaatst naar settings modal
+- Design zegt: NIET onder de topbar. Gaat in de settings modal bij de API-key velden.
+- Dot spec: 8px circle, `background:var(--green)` voor succes, `background:var(--nederland)` voor 0 artikelen
+- Label: 9px IBM Plex Mono 600 uppercase
+
+### Nieuwe bevinding: Saint image placeholder
+- Niet in plan maar visueel kapot: als Wikipedia geen foto geeft heeft de saint card een gat
+- Fix: placeholder box `width:72px height:88px background:var(--amber-bg) border:1px solid var(--amber-border) border-radius:var(--r-sm)` met "✝" in Fraunces italic centered
+
+### Nieuwe bevinding: Dark mode topbar
+- Topbar `#14243a` is hardcoded, niet via CSS token — werkt toevallig maar is technische schuld
+
+## Eng Review Findings (Phase 3)
+
+### Kritieke bugs gevonden (niet in plan):
+1. **Scheduler URL fout**: `http://127.0.0.1:5000/fetch` bestaat niet — route is `/api/fetch`. Scheduler heeft nooit gewerkt. Silently caught 404.
+2. **`_find_claude()` startup crash**: regel 50 `CLAUDE_CMD = _find_claude()` gooit `FileNotFoundError` als Claude CLI niet geïnstalleerd is — vóórdat Flask ook maar start. Claude CLI is nu ongebruikt; verwijder `_find_claude()`, `CLAUDE_CMD` en `claude()` volledig.
+
+### P1 implementatieprecisering:
+- Voeg `_state["last_error"] = ""` toe aan _state dict (regel 55)
+- Sla in `do_fetch()` exception op: `_state["last_error"] = str(e)` vóór `status = "error"`
+- Expose in `/api/status` endpoint
+
+### P2 implementatieprecisering:
+- Bouw synthetische curated dict: articles krijgen `category="overig"`, `rank=i+1`
+- Zet `intro` op "Geen AI-curatie — ruwe artikelen" expliciet
+- Cap op 40 artikelen bij fallback (voorkomen enorme pagina)
+
+### P3 implementatieprecisering:
+- Initialiseer `_state["source_counts"] = {}` in de state dict (regel 55)
+- Gaat in settings modal, NIET onder de topbar (design review)
+
+### P4 implementatieprecisering:
+- "Ouder dan 7 dagen" ≠ "laatste 7 bestanden" — gebruik sort-by-mtime, bewaar laatste 7
+- Simpeler dan datum-cutoff bij meerdere fetches per dag
+
+### Audit trail toevoegingen:
+| 7 | Eng | Verwijder _find_claude() + CLAUDE_CMD + claude() | Mechanical | P5 Explicit | Startup crash als Claude CLI niet geïnstalleerd. Nu ongebruikt. | Laten staan |
+| 8 | Eng | Fix scheduler URL /fetch → /api/fetch | Mechanical | P6 Action | Scheduler heeft nooit gewerkt. 1-regel fix. | Negeren |
+| 9 | Eng | P4: sort-by-mtime ipv date-cutoff | Mechanical | P5 Explicit | "Ouder dan 7 dagen" ≠ "laatste 7 bestanden". Sort is correct. | Date-cutoff |
+| 10 | Eng | Saint image placeholder | Mechanical | P1 Completeness | Ontbreekt in plan; visueel gat in saint card. | Geen placeholder |
