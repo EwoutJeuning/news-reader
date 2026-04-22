@@ -61,7 +61,7 @@ DUTCH_SOURCES = []  # geen Nederlandse bronnen meer
 INTERNATIONAL_SOURCES = [
     {"name": "Foreign Policy",    "rss": "https://foreignpolicy.com/feed/"},
     {"name": "The Economist",     "rss": "https://www.economist.com/international/rss.xml"},
-    {"name": "Reuters",            "rss": "https://feeds.reuters.com/reuters/worldNews"},
+    {"name": "BBC World",           "rss": "https://feeds.bbci.co.uk/news/world/rss.xml"},
     {"name": "New York Times",    "rss": "https://rss.nytimes.com/services/xml/rss/nyt/World.xml"},
     {"name": "Al Jazeera",        "rss": "https://www.aljazeera.com/xml/rss/all.xml"},
     {"name": "Kyiv Independent",  "rss": "https://kyivindependent.com/feed/rss/"},
@@ -244,23 +244,56 @@ def fetch_ukraine_fact() -> dict:
         log(f"  Ukraine fact error: {e}")
     return {"title": "Feit van de dag", "body": "Kon vandaag geen feit ophalen."}
 
-def _get_saint_image(name: str) -> str:
-    """Return a Wikipedia thumbnail URL for the saint, or '' if none found."""
+def _get_saint_image(name: str, saint_url: str = "") -> str:
+    """Return a Wikipedia thumbnail for the saint.
+    Strips religious titles, searches Wikipedia, returns the best portrait."""
+    # Strip common Orthodox title prefixes to get a searchable name
+    simplified = re.sub(
+        r'\b(Holy|Saint|St\.|Blessed|Venerable|Martyr|Hieromartyr|Hierodeacon|'
+        r'Confessor|Bishop|Monk|Nun|Apostle|Prophet|Equal-to-the-Apostles|'
+        r'Righteous|Commemoration|Day of Rejoicing|the|of|and|New)\b',
+        ' ', name, flags=re.IGNORECASE
+    )
+    simplified = re.sub(r'\s+', ' ', simplified).strip()
+    # If simplification ate the whole name, fall back to raw name
+    query = simplified if len(simplified) > 3 else name
     try:
+        # Step 1: search Wikipedia for best matching article
         params = urllib.parse.urlencode({
             "action": "query",
-            "titles": name,
+            "list": "search",
+            "srsearch": query,
+            "srlimit": 1,
+            "srnamespace": 0,
+            "format": "json",
+        })
+        req = urllib.request.Request(
+            f"https://en.wikipedia.org/w/api.php?{params}",
+            headers={"User-Agent": "OchtendBriefing/1.0"},
+        )
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        results = data.get("query", {}).get("search", [])
+        if not results:
+            return ""
+        page_title = results[0]["title"]
+
+        # Step 2: get the thumbnail for that page
+        params2 = urllib.parse.urlencode({
+            "action": "query",
+            "titles": page_title,
             "prop": "pageimages",
             "format": "json",
             "pithumbsize": 300,
             "redirects": 1,
         })
-        api_url = f"https://en.wikipedia.org/w/api.php?{params}"
-        req = urllib.request.Request(api_url, headers={"User-Agent": "OchtendBriefing/1.0"})
-        with urllib.request.urlopen(req, timeout=8) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        pages = data.get("query", {}).get("pages", {})
-        for page in pages.values():
+        req2 = urllib.request.Request(
+            f"https://en.wikipedia.org/w/api.php?{params2}",
+            headers={"User-Agent": "OchtendBriefing/1.0"},
+        )
+        with urllib.request.urlopen(req2, timeout=8) as resp2:
+            data2 = json.loads(resp2.read().decode("utf-8"))
+        for page in data2.get("query", {}).get("pages", {}).values():
             thumb = page.get("thumbnail", {}).get("source", "")
             if thumb:
                 return thumb
@@ -348,7 +381,7 @@ def fetch_orthodox_saint() -> list:
             return saints
 
         # Fetch image for the first saint only (keeps startup fast)
-        saints[0]["image_url"] = _get_saint_image(saints[0]["name"])
+        saints[0]["image_url"] = _get_saint_image(saints[0]["name"], saints[0].get("url", ""))
         return saints
 
     except Exception as e:
@@ -372,16 +405,17 @@ def curate_with_ai(all_articles: list, ukraine_fact: dict, saints: list) -> dict
         log("  AI curation: geen OpenRouter API key. Sla op via Instellingen.")
         return None
 
-    # Build a compact article list for the prompt
+    # Build a compact article list for the prompt — all articles, AI picks the best 20
     article_lines = []
     for i, a in enumerate(all_articles):
         src     = a.get("source","")
         title   = a.get("title","")
-        summary = (a.get("summary","") or "")[:200]
+        summary = (a.get("summary","") or "")[:150]
         url     = a.get("url","")
         article_lines.append(f"{i+1}. [{src}] {title}\n   {summary}\n   {url}")
 
     articles_text = "\n\n".join(article_lines)
+    log(f"  Stuur {len(article_lines)} artikelen naar AI...")
     today_str     = datetime.now().strftime("%A %d %B %Y")
 
     system_prompt = """You are an editor of a concise morning news briefing focused on foreign policy, Ukraine/Russia, and Dutch/international news. Your reader wants the most important stories of the day, clearly explained."""
@@ -439,20 +473,30 @@ Return ONLY valid JSON:
     )
 
     try:
-        with urllib.request.urlopen(req, timeout=60) as resp:
+        with urllib.request.urlopen(req, timeout=90) as resp:
             result = json.loads(resp.read().decode("utf-8"))
+        # Check for API-level error in the response body
+        if "error" in result:
+            log(f"  AI curation API fout: {result['error']}")
+            return None
         raw = result["choices"][0]["message"]["content"].strip()
-        m   = re.search(r'\{[\s\S]*\}', raw)
-        if m:
-            curated = json.loads(m.group())
-            curated["model_used"] = model
-            log(f"  AI curation: {len(curated.get('stories',[]))} verhalen geselecteerd via {model}")
-            return curated
+        log(f"  AI response ontvangen ({len(raw)} tekens)")
+        m = re.search(r'\{[\s\S]*\}', raw)
+        if not m:
+            log(f"  AI curation: geen geldig JSON gevonden in antwoord. Eerste 200 tekens: {raw[:200]}")
+            return None
+        curated = json.loads(m.group())
+        curated["model_used"] = model
+        n = len(curated.get("stories", []))
+        log(f"  AI curation klaar: {n} verhalen via {model}")
+        return curated
     except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8","replace")[:300]
+        body = e.read().decode("utf-8", "replace")[:400]
         log(f"  AI curation HTTP {e.code}: {body}")
+    except json.JSONDecodeError as e:
+        log(f"  AI curation JSON fout: {e}")
     except Exception as e:
-        log(f"  AI curation error: {e}")
+        log(f"  AI curation fout: {e}")
     return None
 
 # ---------------------------------------------------------------------------
@@ -746,7 +790,8 @@ def do_fetch():
         curated = curate_with_ai(all_articles, ukraine_fact, saints)
 
         if not curated:
-            # Geen AI-key: bouw een minimale curated dict van de ruwe artikelen
+            log("  ⚠ AI curation mislukt — ruwe artikelen worden getoond. Zie foutmelding hierboven.")
+            # Geen AI curation: bouw een minimale curated dict van de ruwe artikelen
             raw = all_articles[:40]
             curated = {
                 "intro": "Geen AI-curatie — ruwe artikelen zonder redactionele samenvatting.",
