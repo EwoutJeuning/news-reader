@@ -302,8 +302,11 @@ def _get_saint_image(name: str, saint_url: str = "") -> str:
         ' ', name, flags=re.IGNORECASE
     )
     simplified = re.sub(r'\s+', ' ', simplified).strip()
-    # If simplification ate the whole name, fall back to raw name
-    query = simplified if len(simplified) > 3 else name
+    # Truncate at first comma — OCA headings often add context like ", Brought Before Emperor X"
+    simplified = simplified.split(",")[0].strip()
+    # If simplification ate the whole name, fall back to raw name (also truncated at comma)
+    base = simplified if len(simplified) > 3 else name.split(",")[0].strip()
+    query = f"{base} saint"
     try:
         # Step 1: search Wikipedia for best matching article
         params = urllib.parse.urlencode({
