@@ -26,9 +26,9 @@ def load_config() -> dict:
             cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
         except Exception:
             pass
-    # Allow environment variables to override config.json (e.g. on Render)
+    # Environment variable always wins (set OPENROUTER_API_KEY to skip UI)
     if os.environ.get("OPENROUTER_API_KEY"):
-        cfg.setdefault("openrouter_api_key", os.environ["OPENROUTER_API_KEY"])
+        cfg["openrouter_api_key"] = os.environ["OPENROUTER_API_KEY"]
     return cfg
 
 def save_config(data: dict):
