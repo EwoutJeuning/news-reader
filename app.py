@@ -4,7 +4,7 @@ Run:  python app.py
 Open: http://localhost:5000
 """
 
-import json, re, threading, os, smtplib, time
+import json, re, threading, os, smtplib, time, html as _html
 import urllib.request, urllib.error, urllib.parse, xml.etree.ElementTree as ET
 from datetime import datetime
 from email.mime.multipart import MIMEMultipart
@@ -65,6 +65,7 @@ INTERNATIONAL_SOURCES = [
     {"name": "New York Times",    "rss": "https://rss.nytimes.com/services/xml/rss/nyt/World.xml"},
     {"name": "Al Jazeera",        "rss": "https://www.aljazeera.com/xml/rss/all.xml"},
     {"name": "Kyiv Independent",  "rss": "https://kyivindependent.com/feed/rss/"},
+    {"name": "The Spectator",     "html": "https://www.spectator.co.uk/"},
 ]
 
 UKRAINE_KEYWORDS = [
@@ -135,6 +136,48 @@ def fetch_rss(src: dict) -> list:
         log(f"  RSS fail {name}: {e}")
         return []
 
+
+
+_GOOGLEBOT_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-GB,en;q=0.5",
+}
+
+def fetch_html(src: dict) -> list:
+    name     = src["name"]
+    page_url = src.get("html", "")
+    if not page_url:
+        return []
+    try:
+        req = urllib.request.Request(page_url, headers=_GOOGLEBOT_HEADERS)
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            html = resp.read().decode("utf-8", errors="replace")
+            base_url = resp.url  # final URL after any redirects
+
+        # Split on article/card boundaries
+        chunks = re.split(r'<article|<div class="(?:article|post|card|story)', html, flags=re.IGNORECASE)
+
+        arts = []
+        seen = set()
+        for chunk in chunks[1:]:
+            url_m   = re.search(r'href="(https?://[^"]*spectator[^"]*article[^"]+)"', chunk)
+            title_m = re.search(r'<h[23][^>]*>(.*?)</h[23]>', chunk, re.DOTALL | re.IGNORECASE)
+            if not url_m or not title_m:
+                continue
+            url   = url_m.group(1).split("?")[0]  # strip tracking params
+            title = re.sub(r"<[^>]+>", "", title_m.group(1)).strip()
+            title = _html.unescape(re.sub(r"\s+", " ", title))
+            if not title or url in seen:
+                continue
+            seen.add(url)
+            arts.append({"title": title, "url": url, "summary": "", "source": name, "source_url": page_url})
+            if len(arts) >= 30:
+                break
+        return arts
+    except Exception as e:
+        log(f"  HTML scrape fail {name}: {e}")
+        return []
 
 
 FACTS_LOG_PATH = Path(__file__).parent / "facts_log.json"
@@ -351,7 +394,7 @@ def fetch_orthodox_saint() -> list:
 
             # Extract saint-page link if present
             link_m = re.search(
-                r'href="(/saints/lives/\d{4}/\d{2}/\d{2}/\d+/[^"]+)"', chunk, re.IGNORECASE
+                r'href="(/saints/lives/\d{4}/\d{2}/\d{2}/\d+-[^"]+)"', chunk, re.IGNORECASE
             )
             saint_url = f"https://www.oca.org{link_m.group(1)}" if link_m else url
 
@@ -360,6 +403,7 @@ def fetch_orthodox_saint() -> list:
             paras = re.findall(r"<p[^>]*>(.*?)</p>", chunk, re.DOTALL | re.IGNORECASE)
             for p in paras:
                 txt = re.sub(r"<[^>]+>", "", p).strip()
+                txt = _html.unescape(txt)
                 txt = re.sub(r"\s+", " ", txt)
                 if len(txt) > 60:
                     story = txt[:500]
@@ -419,7 +463,9 @@ def curate_with_ai(all_articles: list, ukraine_fact: dict, saints: list) -> dict
     log(f"  Stuur {len(article_lines)} artikelen naar AI...")
     today_str     = datetime.now().strftime("%A %d %B %Y")
 
-    system_prompt = """You are an editor of a concise morning news briefing focused on foreign policy, Ukraine/Russia, and Dutch/international news. Your reader wants the most important stories of the day, clearly explained."""
+    system_prompt = """You are an editor of a concise morning news briefing focused on foreign policy, Ukraine/Russia, and Dutch/international news. Your reader wants the most important stories of the day, clearly explained.
+
+CRITICAL: You must respond with ONLY a valid JSON object. Do not ask clarifying questions. Do not explain your reasoning. Do not add any text before or after the JSON. Output the JSON immediately."""
 
     user_prompt = f"""Today is {today_str}.
 
@@ -436,7 +482,7 @@ For each story:
 
 Also write a short 2-sentence intro paragraph (in Dutch) summarizing the overall news mood today.
 
-Return ONLY valid JSON:
+Do NOT ask any questions. Do NOT explain your process. Output ONLY valid JSON, starting with {{ and ending with }}:
 {{
   "intro": "Twee zinnen over de toon van het nieuws vandaag...",
   "stories": [
@@ -541,7 +587,7 @@ def render_newsletter(curated: dict, ukraine_fact: dict, saints: list) -> str:
         if not href.startswith("http"): href = "#"
         feast_html = f'<span class="feast-label">{feast}</span>' if feast else ""
         img_html   = (f'<img class="saint-img" src="{esc(img_url)}" alt="{name}" loading="lazy">'
-                      if img_url else '<div class="saint-img-placeholder">✝</div>')
+                      if img_url else '')
         return f"""<div class="saint-card">{img_html}{feast_html}
           <h4><a href="{esc(href)}" target="_blank">{name}</a></h4>
           <p>{story_txt}</p>
@@ -776,7 +822,7 @@ def do_fetch():
         counts = {}
         for src in DUTCH_SOURCES + INTERNATIONAL_SOURCES:
             log(f"  {src['name']}")
-            arts = fetch_rss(src)
+            arts = fetch_html(src) if src.get("html") else fetch_rss(src)
             counts[src["name"]] = len(arts)
             log(f"    → {len(arts)}")
             all_articles.extend(arts)
@@ -1004,12 +1050,7 @@ SHELL = r"""<!DOCTYPE html>
     .saint-img{float:right;width:72px;height:88px;object-fit:cover;
       border-radius:var(--r-sm);border:1px solid var(--amber-border);
       margin:0 0 .4rem .75rem}
-    .saint-img-placeholder{float:right;width:72px;height:88px;
-      border-radius:var(--r-sm);border:1px solid var(--amber-border);
-      background:var(--amber-bg);margin:0 0 .4rem .75rem;
-      display:flex;align-items:center;justify-content:center;
-      font-family:var(--ff-d);font-size:1.6rem;font-style:italic;
-      color:var(--amber-border)}
+
 
     /* ── FALLBACK CARD STYLES ────────────────────────────────────────── */
     .section-label{display:flex;align-items:center;gap:.6rem;margin:1.6rem 0 .65rem}
@@ -1384,7 +1425,7 @@ def _daily_fetch_scheduler():
         log("[scheduler] Auto-fetch gestart")
         try:
             req = urllib.request.Request(
-                "http://127.0.0.1:5000/api/fetch",
+                f"http://127.0.0.1:{os.environ.get('PORT', 5000)}/api/fetch",
                 data=b"",
                 method="POST",
             )
@@ -1401,4 +1442,5 @@ if __name__ == "__main__":
     print("  Voeg API key toe via het ⚙ tandwiel")
     print("  Auto-fetch elke ochtend om 07:00")
     print("="*52 + "\n")
-    app.run(host="127.0.0.1", port=5000, debug=False)
+    port = int(os.environ.get("PORT", 5000))
+    app.run(host="0.0.0.0", port=port, debug=False)
