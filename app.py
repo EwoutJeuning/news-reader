@@ -20,12 +20,16 @@ app = Flask(__name__)
 CONFIG_PATH = Path(__file__).parent / "config.json"
 
 def load_config() -> dict:
+    cfg = {}
     if CONFIG_PATH.exists():
         try:
-            return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
         except Exception:
             pass
-    return {}
+    # Allow environment variables to override config.json (e.g. on Render)
+    if os.environ.get("OPENROUTER_API_KEY"):
+        cfg.setdefault("openrouter_api_key", os.environ["OPENROUTER_API_KEY"])
+    return cfg
 
 def save_config(data: dict):
     cfg = load_config()
